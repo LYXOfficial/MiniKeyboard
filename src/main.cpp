@@ -114,7 +114,7 @@ void setup() {
   // Threshold = avg * 0.9
   for (uint8_t i = 0; i < 24; i++) {
     int avg = sum[i] / 8;
-    int t = avg / 10 * 9;
+    int t = avg / 10.0 * 9;
     btnbaseline[i] = (t < 0) ? 0 : (uint8_t)t;
   }
   Serial.print("Idle avg & Thresholds: ");
