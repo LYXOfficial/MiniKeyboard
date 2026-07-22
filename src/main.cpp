@@ -12,23 +12,18 @@
 // Macro keys are the last 4 touch sensors
 #define MACRO_KEY_START 17
 #define MACRO_KEY_COUNT 4
-#define LONG_PRESS_MS   2000  // 2 seconds for reset
+#define LONG_PRESS_MS   2000
 
 Adafruit_MPR121 mpr1 = Adafruit_MPR121();
 Adafruit_MPR121 mpr2 = Adafruit_MPR121();
 
-// Instantiate BLE Keyboard with device name and manufacturer
 BleKeyboard bleKeyboard("AriaKeyboard", "Aria", 100);
 KeyboardLEDs leds;
 
-// baseline thresholds per electrode
-const uint8_t btnbaseline[24] = {11, 11, 12, 11, 10, 11, 12, 9,
-                                 10, 11, 11, 10, 9, 8,  7,  6,
-                                 9, 13, 13, 13, 13, 10, 10, 10};
+// Per-electrode thresholds — calibrated at boot
+uint8_t btnbaseline[24];
 
-// HID keycode mapping for 24 electrodes.
-// Using USB HID keycodes (see USB HID Usage Tables)
-// Note: Ensure the new library supports these raw HID codes or maps them correctly.
+// HID keycodes (USB HID Usage Tables, Keyboard/Keypad page 0x07)
 #define KEY_NUM_LOCK        0x53
 #define KEY_KP_DIVIDE       0x54
 #define KEY_KP_MULTIPLY     0x55
@@ -46,8 +41,6 @@ const uint8_t btnbaseline[24] = {11, 11, 12, 11, 10, 11, 12, 9,
 #define KEY_KP_9            0x61
 #define KEY_KP_0            0x62
 #define KEY_KP_DECIMAL      0x63
-
-// Macro key HID codes (F13-F16 for customizable macros)
 #define KEY_F13             0x68
 #define KEY_F14             0x69
 #define KEY_F15             0x6A
@@ -79,24 +72,21 @@ const uint8_t hidmap[24] = {
     0, 0, 0            // 21-23 unmapped
 };
 
-// Track previous key states for press/release
-uint32_t prevTouched = 0;
-
-// Long press detection for macro keys reset
+// Debounce: 2 consecutive readings in same state to confirm
+uint32_t prevRaw = 0, prevDebounced = 0;
 uint32_t allMacroStartTime = 0;
 bool allMacroPressed = false;
 
 void setup() {
   Serial.begin(115200);
 
-  // Initialize BLE Keyboard
   bleKeyboard.begin();
+  bleKeyboard.releaseAll();
   leds.begin();
 
   delay(500);
   Serial.println("MPR121 HID keyboard start (BLE)");
 
-  // I2C
   Wire.begin(SDA_PIN, SCL_PIN);
   delay(50);
 
@@ -110,113 +100,111 @@ void setup() {
   } else {
     Serial.println("Found MPR121 @0x5B");
   }
+
+
+  // Calibrate: sample 8 times, use average as idle baseline
+  Serial.println("Calibrating... keep hands off!");
+  delay(500);
+  uint32_t sum[24] = {0};
+  for (int s = 0; s < 8; s++) {
+    delay(50);
+    for (uint8_t i = 0; i < 12; i++) sum[i] += mpr1.filteredData(i);
+    for (uint8_t i = 0; i < 12; i++) sum[12 + i] += mpr2.filteredData(i);
+  }
+  // Threshold = avg * 0.9
+  for (uint8_t i = 0; i < 24; i++) {
+    int avg = sum[i] / 8;
+    int t = avg / 10 * 9;
+    btnbaseline[i] = (t < 0) ? 0 : (uint8_t)t;
+  }
+  Serial.print("Idle avg & Thresholds: ");
+  for (uint8_t i = 0; i < 24; i++) {
+    Serial.print(sum[i] / 8); Serial.print(">"); Serial.print(btnbaseline[i]);
+    if (i == 11) Serial.print("|"); else if (i < 23) Serial.print(" ");
+  }
+  Serial.println();
+}
+
+inline void readTouch(uint32_t &curTouched) {
+  curTouched = 0;
+  for (uint8_t i = 0; i < 12; i++) {
+    if (mpr1.filteredData(i) < btnbaseline[i]) curTouched |= (1UL << i);
+  }
+  for (uint8_t i = 0; i < 12; i++) {
+    if (mpr2.filteredData(i) < btnbaseline[12 + i]) curTouched |= (1UL << (12 + i));
+  }
 }
 
 void loop() {
-  // Update LED animations
   bool isConnected = bleKeyboard.isConnected();
-  // Note: hasBonded is not easily available in standard BLEKeyboard. 
-  // Assuming false for now (breathing when disconnected).
-  bool hasBonded = false; 
-  
-  leds.update(isConnected, hasBonded);
-  
-  // Handle touch input less frequently
-  static uint32_t lastTouch = 0;
-  if (millis() - lastTouch < 20) return;
-  lastTouch = millis();
-  
-  // Build current touched bitmask (24 bits: mpr1[0..11] + mpr2[0..11])
-  uint32_t curTouched = 0;
 
-  for (uint8_t i = 0; i < 12; i++) {
-    if (mpr1.filteredData(i) < btnbaseline[i]) {
-      curTouched |= (1UL << i);
-    }
-  }
-  for (uint8_t i = 0; i < 12; i++) {
-    if (mpr2.filteredData(i) < btnbaseline[12 + i]) {
-      curTouched |= (1UL << (12 + i));
-    }
+  // Read raw touch sensors
+  uint32_t curRaw;
+  readTouch(curRaw);
+
+  // --- Debounce: 2 consecutive readings to confirm state ---
+  // Keys touched in BOTH current and previous reading → definitely pressed
+  uint32_t defPressed  = curRaw & prevRaw;
+  // Keys untouched in BOTH readings → definitely released
+  uint32_t defReleased = ~curRaw & ~prevRaw;
+  // Keys in transition (raw changed this reading) → keep previous debounced state
+  uint32_t curDebounced = defPressed | (prevDebounced & ~defReleased);
+
+  // Edge detection on debounced state
+  uint32_t justPressed  = curDebounced & ~prevDebounced;
+  uint32_t justReleased = ~curDebounced & prevDebounced;
+
+  // --- Send BLE events ---
+  const uint32_t macroMask = (1UL << 17) | (1UL << 18) | (1UL << 19) | (1UL << 20);
+  for (uint8_t i = 0; i < 24; i++) {
+    uint8_t hid = hidmap[i];
+    if (hid == 0) continue;
+    if (justPressed  & (1UL << i)) bleKeyboard.pressRaw(hid);
+    if (justReleased & (1UL << i)) bleKeyboard.releaseRaw(hid);
   }
 
-  // Check for long press of all 4 macro keys for reset
-  uint32_t macroMask = 0;
-  for (int i = 0; i < MACRO_KEY_COUNT; i++) {
-    macroMask |= (1UL << (MACRO_KEY_START + i));
-  }
-  
-  bool allMacroNow = (curTouched & macroMask) == macroMask;
-  
-  // Debug macro keys if any are pressed
-  if (curTouched & macroMask) {
-    static uint32_t lastMacroDebug = 0;
-    if (millis() - lastMacroDebug > 200) {
-      lastMacroDebug = millis();
-      Serial.printf("Macro keys: %c%c%c%c (Mask: 0x%08X, Target: 0x%08X)\n",
-        (curTouched & (1UL << 17)) ? '1' : '0',
-        (curTouched & (1UL << 18)) ? '1' : '0',
-        (curTouched & (1UL << 19)) ? '1' : '0',
-        (curTouched & (1UL << 20)) ? '1' : '0',
-        curTouched & macroMask,
-        macroMask);
-    }
-  }
-  
+  // --- Macro long press: all 4 for 2s = restart BLE ---
+  bool allMacroNow = (curDebounced & macroMask) == macroMask;
   if (allMacroNow && !allMacroPressed) {
-    // All macro keys just pressed together
     allMacroStartTime = millis();
     allMacroPressed = true;
   } else if (!allMacroNow) {
     allMacroPressed = false;
     allMacroStartTime = 0;
   } else if (allMacroPressed && (millis() - allMacroStartTime >= LONG_PRESS_MS)) {
-    // Long press detected - reset pairing
-    Serial.println("Long press detected - clearing all bonds!");
-    
-    // Note: clearAllBonding() is not available in standard BLEKeyboard.
-    // If needed, we would need to access the underlying BLE stack.
-    // For now, we just reset the LED state to indicate action.
-    leds.setState(LED_BREATH_PAIRING);
-    
-    // Reset state
-    allMacroPressed = false;
-    allMacroStartTime = 0;
-    prevTouched = curTouched; 
+    Serial.println("Long press — restarting BLE!");
+    ESP.restart();
     return;
   }
 
-  // Detect press/release
-  uint32_t justPressed = curTouched & ~prevTouched;
-  uint32_t justReleased = ~curTouched & prevTouched;
-
-  for (uint8_t i = 0; i < 24; i++) {
-    uint8_t hid = hidmap[i];
-    if (hid == 0) continue;
-
-    if (justPressed & (1UL << i)) {
-      bleKeyboard.pressRaw(hid);
-      Serial.printf("Key %d pressed (HID 0x%02X)\n", i, hid);
-    }
-    if (justReleased & (1UL << i)) {
-      bleKeyboard.releaseRaw(hid);
-      Serial.printf("Key %d released (HID 0x%02X)\n", i, hid);
-    }
+  // --- LEDs ---
+  leds.setNumLock(bleKeyboard.leds & 0x01);
+  uint8_t macroBits = (isConnected) ? ((curDebounced >> 17) & 0x0F) : 0;
+  if (macroBits) {
+    analogWrite(LED_MACRO_0, (macroBits & 0x01) ? 255 : 0);
+    analogWrite(LED_MACRO_1, (macroBits & 0x02) ? 255 : 0);
+    analogWrite(LED_MACRO_2, (macroBits & 0x04) ? 255 : 0);
+    analogWrite(LED_MACRO_3, (macroBits & 0x08) ? 255 : 0);
+  } else {
+    leds.update(isConnected, false, 0);
   }
 
-  prevTouched = curTouched;
-
-  // Debug print every 500ms
+  // --- Housekeeping ---
+  prevRaw = curRaw;
+  prevDebounced = curDebounced;
+  delay(3);  // ~5ms sensor cycle, yields to BLE task
+  // Debug every 500ms
   static uint32_t lastDebug = 0;
   if (millis() - lastDebug > 500) {
     lastDebug = millis();
-    Serial.print("touched: ");
-    for (uint8_t i = 0; i < 24; i++) {
-      Serial.print((curTouched & (1UL << i)) ? '1' : '0');
-      if (i == 11) Serial.print('|');
-    }
-    Serial.print(" BLE:");
-    Serial.print(bleKeyboard.isConnected() ? "connected" : "advertising");
+    // Raw values line
+    Serial.print("raw: ");
+    for (uint8_t i = 0; i < 12; i++) { Serial.print(mpr1.filteredData(i)); Serial.print(" "); }
+    for (uint8_t i = 0; i < 12; i++) { Serial.print(mpr2.filteredData(i)); if (i < 11) Serial.print(" "); }
     Serial.println();
+    // Touch state line
+    Serial.print("touch: ");
+    for (uint8_t i = 0; i < 24; i++) { Serial.print((curDebounced & (1UL << i)) ? '1' : '0'); if (i == 11) Serial.print('|'); }
+    Serial.printf(" BLE:%s\n", isConnected ? "conn" : "adv");
   }
 }

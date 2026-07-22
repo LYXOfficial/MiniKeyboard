@@ -12,29 +12,83 @@
 
 // Animation timing
 #define BOOT_INTERVAL_MS    50
-#define BLINK_INTERVAL_MS   50
 #define BREATH_PERIOD_MS    2000
 
 // LED animation states
 enum LEDState {
   LED_OFF,
-  LED_BOOT_RUNNING,     // Running lights during boot
-  LED_BLINK_CONNECTING, // Blinking while connecting (has pairing)
-  LED_BREATH_PAIRING,   // Breathing while waiting for pairing (no paired devices)
-  LED_CONNECTED         // All off when connected
+  LED_BOOT_RUNNING,
+  LED_BLINK_CONNECTING,
+  LED_BREATH_PAIRING,
+  LED_CONNECTED
 };
 
 class KeyboardLEDs {
 public:
-  KeyboardLEDs() : _ledState(LED_OFF), _ledTimer(0), _ledStep(0) {}
+  KeyboardLEDs() : _ledState(LED_OFF), _ledTimer(0), _ledStep(0),
+                   _flashTimer(0), _flashCount(0), _flashActive(false),
+                   _numLockOn(false), _macroMask(0) {}
 
   void begin() {
-    // Initialize macro LEDs - all off
-    // Use analogWrite (LEDC) for smooth breathing
     _setMacroLEDs(false, false, false, false);
+    analogWrite(LED_NUMLOCK, 0);
     _ledState = LED_BOOT_RUNNING;
     _ledTimer = millis();
     _ledStep = 0;
+  }
+
+  // --- Called from main loop every iteration ---
+  void update(bool isConnected, bool hasBonded, uint8_t macroTouched) {
+    static bool _wasConnected = false;
+    _macroMask = macroTouched;
+
+    // Detect connect → trigger flash
+    if (isConnected && !_wasConnected) {
+      _flashActive = true;
+      _flashCount = 0;
+      _flashTimer = millis();
+    }
+    _wasConnected = isConnected;
+
+    // Run connection flash (overrides everything while active)
+    if (_flashActive) {
+      _runFlash();
+      return;
+    }
+
+    // Macro feedback LEDs → set directly
+    _setMacroLEDs(macroTouched & 0x01, macroTouched & 0x02,
+                  macroTouched & 0x04, macroTouched & 0x08);
+
+    // If macro active, just do feedback (no animation)
+    if (macroTouched) return;
+
+    // State transitions
+    if (isConnected && _ledState != LED_CONNECTED) {
+      setState(LED_CONNECTED);
+    } else if (!isConnected && _ledState == LED_CONNECTED) {
+      setState(hasBonded ? LED_BLINK_CONNECTING : LED_BREATH_PAIRING);
+    }
+
+    // Animation
+    switch (_ledState) {
+      case LED_BOOT_RUNNING:
+        _runBootSequence(hasBonded);
+        break;
+      case LED_BLINK_CONNECTING:
+      case LED_BREATH_PAIRING:
+        _runBreathAnimation();
+        break;
+      case LED_CONNECTED:
+      case LED_OFF:
+      default:
+        break;
+    }
+  }
+
+  void setNumLock(bool on) {
+    _numLockOn = on;
+    analogWrite(LED_NUMLOCK, on ? 255 : 0);
   }
 
   void setState(LEDState state) {
@@ -42,87 +96,63 @@ public:
       _ledState = state;
       _ledTimer = millis();
       _ledStep = 0;
-      if (state == LED_CONNECTED || state == LED_OFF) {
-        _setMacroLEDs(false, false, false, false);
-      }
     }
   }
 
-  LEDState getState() {
-    return _ledState;
-  }
-
-  void update(bool isConnected, bool hasBonded) {
-    // Check for connection state changes
-    static bool _wasConnected = false;
-    
-    if (isConnected && !_wasConnected) {
-      // Just connected
-      setState(LED_CONNECTED);
-    } else if (!isConnected && _wasConnected) {
-      // Just disconnected
-      if (hasBonded) {
-        setState(LED_BLINK_CONNECTING);
-      } else {
-        setState(LED_BREATH_PAIRING);
-      }
-    }
-    _wasConnected = isConnected;
-    
-    // Run animation based on current state
-    switch (_ledState) {
-      case LED_BOOT_RUNNING:
-        _runBootSequence(hasBonded);
-        break;
-      case LED_BLINK_CONNECTING:
-        // Original code used _runBreathAnimation here despite the name
-        _runBreathAnimation(); 
-        break;
-      case LED_BREATH_PAIRING:
-        _runBreathAnimation();
-        break;
-      case LED_CONNECTED:
-      case LED_OFF:
-      default:
-        // LEDs already off
-        break;
-    }
-  }
+  LEDState getState() { return _ledState; }
 
 private:
   LEDState _ledState;
   uint32_t _ledTimer;
-  uint8_t _ledStep;
+  uint8_t  _ledStep;
+  // Connection flash
+  uint32_t _flashTimer;
+  uint8_t  _flashCount;
+  bool     _flashActive;
+  // NumLock
+  bool     _numLockOn;
+  // Macro feedback
+  uint8_t  _macroMask;
 
-  void _setMacroLEDs(bool led4, bool led5, bool led6, bool led7) {
-    analogWrite(LED_MACRO_0, led4 ? 255 : 0);
-    analogWrite(LED_MACRO_1, led5 ? 255 : 0);
-    analogWrite(LED_MACRO_2, led6 ? 255 : 0);
-    analogWrite(LED_MACRO_3, led7 ? 255 : 0);
+  void _setMacroLEDs(bool l0, bool l1, bool l2, bool l3) {
+    analogWrite(LED_MACRO_0, l0 ? 255 : 0);
+    analogWrite(LED_MACRO_1, l1 ? 255 : 0);
+    analogWrite(LED_MACRO_2, l2 ? 255 : 0);
+    analogWrite(LED_MACRO_3, l3 ? 255 : 0);
   }
 
-  void _setMacroBrightness(uint8_t brightness) {
-    analogWrite(LED_MACRO_0, brightness);
-    analogWrite(LED_MACRO_1, brightness);
-    analogWrite(LED_MACRO_2, brightness);
-    analogWrite(LED_MACRO_3, brightness);
+  void _setMacroBrightness(uint8_t b) {
+    analogWrite(LED_MACRO_0, b);
+    analogWrite(LED_MACRO_1, b);
+    analogWrite(LED_MACRO_2, b);
+    analogWrite(LED_MACRO_3, b);
+  }
+
+  void _runFlash() {
+    // 2 blinks: on→off→on→off, ~250ms each phase (~500ms interval)
+    uint32_t now = millis();
+    if (now - _flashTimer >= 250) {
+      _flashTimer = now;
+      _flashCount++;
+    }
+    if (_flashCount >= 4) {
+      _flashActive = false;
+      _setMacroBrightness(0);
+      setState(LED_CONNECTED);
+    } else {
+      _setMacroBrightness((_flashCount % 2) ? 0 : 255);
+    }
   }
 
   void _runBootSequence(bool hasBonded) {
     uint32_t now = millis();
     if (now - _ledTimer >= BOOT_INTERVAL_MS) {
       _ledTimer = now;
-      // Turn on one LED at a time: 0->1->2->3
       _setMacroLEDs(_ledStep == 0, _ledStep == 1, _ledStep == 2, _ledStep == 3);
       _ledStep++;
       if (_ledStep >= 4) {
         _setMacroLEDs(false, false, false, false);
-        // Boot sequence done, switch to next state
-        if (hasBonded) {
-          _ledState = LED_BLINK_CONNECTING;
-        } else {
-          _ledState = LED_BREATH_PAIRING;
-        }
+        _ledState = hasBonded ? LED_BLINK_CONNECTING : LED_BREATH_PAIRING;
         _ledTimer = now;
         _ledStep = 0;
       }
@@ -132,12 +162,8 @@ private:
   void _runBreathAnimation() {
     uint32_t now = millis();
     uint32_t elapsed = (now - _ledTimer) % BREATH_PERIOD_MS;
-    
-    // Calculate brightness 0-255 using sine approximation
     float phase = (float)elapsed / BREATH_PERIOD_MS * 2.0 * PI;
-    // Sine wave shifted to 0-255 range
-    int brightness = (int)((sin(phase - PI/2) + 1.0) * 127.5);
-    
+    int brightness = (int)((sin(phase - PI / 2) + 1.0) * 127.5);
     _setMacroBrightness(brightness);
   }
 };
