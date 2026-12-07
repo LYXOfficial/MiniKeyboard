@@ -472,13 +472,9 @@ void loop() {
     }
   }
 
-  // Yield briefly (in USB mode, yield only periodically so bus polling stays near 100%)
+  // Yield briefly (in USB mode, yield without a 1ms sleep blind-spot so EP0 SET_REPORT isn't missed)
   if (gSettings.mode == TransportMode::USB) {
-    static uint8_t usbYieldDiv = 0;
-    if (++usbYieldDiv >= 10) {
-      usbYieldDiv = 0;
-      delay(1);
-    }
+    taskYIELD();
   } else {
     delay(3);
   }

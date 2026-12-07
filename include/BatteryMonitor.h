@@ -23,8 +23,12 @@ private:
 
   uint16_t _adcMv           = 0;
   uint16_t _batMv           = 0;
+  uint16_t _latchedBatMv    = 0;
   float    _filteredBatMv   = 0.0f;
   uint8_t  _percent         = 100;
+  uint8_t  _riseStreak      = 0;
+  uint8_t  _jumpStreak      = 0;
+  int8_t   _jumpDir         = 0;
   uint32_t _lastSampleMs    = 0;
   uint32_t _shutdownStartMs = 0;
   bool     _hasReading      = false;

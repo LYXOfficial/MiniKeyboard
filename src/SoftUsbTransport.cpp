@@ -40,6 +40,12 @@ constexpr uint8_t SYM_J   = 0;  // LS Idle: D+=0, D-=1
 constexpr uint8_t SYM_K   = 1;  // LS Active: D+=1, D-=0
 constexpr uint8_t SYM_SE0 = 2;  // End of Packet: D+=0, D-=0
 
+// Packet handling bitmask returned by handleUsbPacket()
+constexpr uint8_t PKT_NONE    = 0x00;
+constexpr uint8_t PKT_EP0     = 0x01;
+constexpr uint8_t PKT_EP1_NAK = 0x02;
+constexpr uint8_t PKT_EP1_TX  = 0x04;
+
 // ============================================================================
 // USB Descriptors (kept in DRAM so IRAM ISR never stalls on Flash cache)
 // ============================================================================
@@ -163,11 +169,14 @@ struct UsbRtcDiag {
   uint32_t      crc5Bad;
   uint32_t      validPkts;
   uint32_t      setups;
+  uint32_t      ep0Out;
+  uint32_t      ledUpdates;
   uint32_t      ep1Nak;
   uint32_t      ep1Tx;
   uint32_t      ep1Ack;
   uint32_t      ep1NoAck;
   uint8_t       ep1LastHs;
+  uint8_t       lastLed;
   uint8_t       extPullup;
   uint8_t       configured;
   uint8_t       addr;
@@ -175,7 +184,7 @@ struct UsbRtcDiag {
   UsbTraceEntry trace[16];
 };
 
-constexpr uint32_t USB_DIAG_MAGIC = 0x55534232UL;
+constexpr uint32_t USB_DIAG_MAGIC = 0x55534233UL;
 RTC_NOINIT_ATTR static UsbRtcDiag gUsbDiag;
 
 FORCE_INLINE_ATTR void logUsbTrace(const uint8_t* data, int len) {
@@ -295,7 +304,7 @@ bool SoftUsbTransport::begin() {
 
   // 5. Reset protocol state & RTC trace
   handleBusReset();
-  rebuildEp1Packets();
+  rebuildEp1Packets(_keyReport);
   memset(&gUsbDiag, 0, sizeof(gUsbDiag));
   gUsbDiag.magic     = USB_DIAG_MAGIC;
   gUsbDiag.extPullup = _usingExtPullup ? 1 : 0;
@@ -344,6 +353,11 @@ void SoftUsbTransport::dumpLastRtcDiag(Stream* out) {
               static_cast<unsigned long>(gUsbDiag.setups),
               gUsbDiag.addr,
               gUsbDiag.configured);
+  out->printf("EP0: setups=%lu out=%lu ledUpdates=%lu lastLed=0x%02X\n",
+              static_cast<unsigned long>(gUsbDiag.setups),
+              static_cast<unsigned long>(gUsbDiag.ep0Out),
+              static_cast<unsigned long>(gUsbDiag.ledUpdates),
+              gUsbDiag.lastLed);
   out->printf("EP1: nak=%lu tx=%lu ack=%lu noAck=%lu lastHs=0x%02X\n",
               static_cast<unsigned long>(gUsbDiag.ep1Nak),
               static_cast<unsigned long>(gUsbDiag.ep1Tx),
@@ -359,33 +373,43 @@ void SoftUsbTransport::dumpLastRtcDiag(Stream* out) {
   }
 }
 
+void IRAM_ATTR SoftUsbTransport::clearEp1Queue() {
+  for (int i = 0; i < 8; ++i) _keyReport[i] = 0;
+  _ep1QHead    = 0;
+  _ep1QTail    = 0;
+  _ep1QCount   = 0;
+  _reportDirty = false;
+}
+
 void SoftUsbTransport::handleBusReset() {
-  _address        = 0;
-  _pendingAddress = 0;
-  _configured     = false;
-  _ep0State       = Ep0State::IDLE;
-  _ep0Toggle      = true;
-  _ep0NeedZlp     = false;
-  _ep0Len         = 0;
-  _ep0Offset      = 0;
-  _ep1Toggle      = false;
-  _leds           = 0;
-  _reportDirty    = false;
+  _address         = 0;
+  _pendingAddress  = 0;
+  _configured      = false;
+  _ep0State        = Ep0State::IDLE;
+  _ep0Toggle       = true;
+  _ep0NeedZlp      = false;
+  _ep0Len          = 0;
+  _ep0Offset       = 0;
+  _ep1Toggle       = false;
+  _postConfigGrace = 0;
+  _leds            = 0;
+  clearEp1Queue();
 }
 
 void SoftUsbTransport::task() {
   // Phase-locked IRAM bus-polling window:
-  // - When configured: waits up to 24ms for the next 16ms EP1 IN poll, then returns IMMEDIATELY
-  //   so loop() runs its ~1.1ms I2C scan inside the guaranteed 15ms quiet dead-zone (0% collision!).
+  // - When configured: waits up to 24ms for the next 16ms EP1 IN poll, keeps a brief EP0
+  //   grace window after EP1 TX / SET_CONFIGURATION so host SET_REPORT (NumLock LED) is
+  //   caught reliably, then returns so loop() runs I2C scan in the quiet window.
   // - During enumeration: 35ms idle window extended continuously while packets flow.
   const uint32_t windowMs = _configured ? 24 : 35;
   pollBusWindow(windowMs * 160000UL);
 }
 
-void SoftUsbTransport::rebuildEp1Packets() {
+void IRAM_ATTR SoftUsbTransport::rebuildEp1Packets(const uint8_t* report) {
   uint8_t pkt[12];
-  for (int i = 0; i < 8; ++i) pkt[1 + i] = _keyReport[i];
-  uint16_t crc = crc16(_keyReport, 8);
+  for (int i = 0; i < 8; ++i) pkt[1 + i] = report[i];
+  uint16_t crc = crc16(report, 8);
   pkt[9]       = static_cast<uint8_t>(crc & 0xFF);
   pkt[10]      = static_cast<uint8_t>((crc >> 8) & 0xFF);
 
@@ -393,6 +417,49 @@ void SoftUsbTransport::rebuildEp1Packets() {
   encodePacketSymbols(pkt, 11, _ep1Syms[0], &_ep1SymLen[0]);
   pkt[0] = PID_DATA1;
   encodePacketSymbols(pkt, 11, _ep1Syms[1], &_ep1SymLen[1]);
+}
+
+void SoftUsbTransport::enqueueEp1Report() {
+  if (!_configured) {
+    // Before configuration, keep only the latest report snapshot
+    for (int i = 0; i < 8; ++i) _ep1Queue[0][i] = _keyReport[i];
+    _ep1QHead  = 0;
+    _ep1QTail  = 1;
+    _ep1QCount = 1;
+    rebuildEp1Packets(_ep1Queue[0]);
+    _reportDirty = true;
+    return;
+  }
+
+  if (_ep1QCount == 0) {
+    for (int i = 0; i < 8; ++i) _ep1Queue[0][i] = _keyReport[i];
+    _ep1QHead  = 0;
+    _ep1QTail  = 1;
+    _ep1QCount = 1;
+    rebuildEp1Packets(_ep1Queue[0]);
+    _reportDirty = true;
+    return;
+  }
+
+  // Deduplicate against the newest queued report
+  uint8_t lastIdx = static_cast<uint8_t>((_ep1QTail + EP1_QUEUE_SIZE - 1U) % EP1_QUEUE_SIZE);
+  bool    same    = true;
+  for (int i = 0; i < 8; ++i) {
+    if (_ep1Queue[lastIdx][i] != _keyReport[i]) {
+      same = false;
+      break;
+    }
+  }
+  if (same) return;
+
+  if (_ep1QCount < EP1_QUEUE_SIZE) {
+    for (int i = 0; i < 8; ++i) _ep1Queue[_ep1QTail][i] = _keyReport[i];
+    _ep1QTail  = static_cast<uint8_t>((_ep1QTail + 1U) % EP1_QUEUE_SIZE);
+    _ep1QCount = static_cast<uint8_t>(_ep1QCount + 1U);
+  } else {
+    // Queue full: coalesce into the newest pending slot while keeping head intact
+    for (int i = 0; i < 8; ++i) _ep1Queue[lastIdx][i] = _keyReport[i];
+  }
 }
 
 void SoftUsbTransport::pressRaw(uint8_t hidCode) {
@@ -420,8 +487,7 @@ void SoftUsbTransport::pressRaw(uint8_t hidCode) {
     }
   }
   if (changed) {
-    rebuildEp1Packets();
-    _reportDirty = true;
+    enqueueEp1Report();
   }
 }
 
@@ -429,8 +495,11 @@ void SoftUsbTransport::releaseRaw(uint8_t hidCode) {
   if (hidCode == 0) return;
   bool changed = false;
   if (hidCode >= 0xE0 && hidCode <= 0xE7) {
-    _keyReport[0] &= static_cast<uint8_t>(~(1U << (hidCode - 0xE0)));
-    changed = true;
+    uint8_t mask = static_cast<uint8_t>(1U << (hidCode - 0xE0));
+    if (_keyReport[0] & mask) {
+      _keyReport[0] &= static_cast<uint8_t>(~mask);
+      changed = true;
+    }
   } else {
     for (int i = 2; i < 8; ++i) {
       if (_keyReport[i] == hidCode) {
@@ -440,15 +509,21 @@ void SoftUsbTransport::releaseRaw(uint8_t hidCode) {
     }
   }
   if (changed) {
-    rebuildEp1Packets();
-    _reportDirty = true;
+    enqueueEp1Report();
   }
 }
 
 void SoftUsbTransport::releaseAll() {
-  for (int i = 0; i < 8; ++i) _keyReport[i] = 0;
-  rebuildEp1Packets();
-  _reportDirty = true;
+  bool changed = false;
+  for (int i = 0; i < 8; ++i) {
+    if (_keyReport[i] != 0) {
+      _keyReport[i] = 0;
+      changed       = true;
+    }
+  }
+  if (changed || _ep1QCount > 0) {
+    enqueueEp1Report();
+  }
 }
 
 uint8_t IRAM_ATTR SoftUsbTransport::crc5(uint16_t data11) {
@@ -478,14 +553,18 @@ void IRAM_ATTR SoftUsbTransport::pollBusWindow(uint32_t windowCycles) {
   const uint32_t dpMask        = _dpMask;
   const uint32_t busMask       = _busMask;
   uint32_t       tHardStart    = readCycles();
-  uint32_t       maxHoldCycles = _configured ? windowCycles : (450UL * 160000UL);
-  constexpr uint32_t SLICE_MAX = 12UL * 160000UL;  // 12ms max per IRQ-off slice (<< 300ms IWDT)
+  uint32_t       maxHoldCycles = _configured ? (45UL * 160000UL) : (450UL * 160000UL);
+  constexpr uint32_t SLICE_MAX            = 12UL * 160000UL;   // 12ms max per IRQ-off slice
+  constexpr uint32_t POST_TX_GRACE_CYCLES = 4UL * 160000UL;    // 4ms window for host SET_REPORT (LEDs)
+  constexpr uint32_t EP0_SETTLE_CYCLES    = 300UL * 160UL;     // 300us settle after EP0 completes
 
   uint32_t tIdleStart = tHardStart;
   uint32_t se0Start   = 0;
   bool     inSe0      = false;
 
-  bool ep1Handled = false;
+  bool     ep1Handled = false;
+  bool     inGrace    = false;
+  uint32_t graceUntil = 0;
 
   while (!ep1Handled &&
          (readCycles() - tIdleStart) < windowCycles &&
@@ -500,13 +579,40 @@ void IRAM_ATTR SoftUsbTransport::pollBusWindow(uint32_t windowCycles) {
       uint32_t pins = GPIO.in.val & busMask;
       if (pins & dpMask) {
         inSe0 = false;
-        if (handleUsbPacket() && _configured) {
-          // EP1 IN just completed! Exit immediately to run I2C scan in the 15ms quiet window!
-          ep1Handled = true;
-          break;
-        }
+        uint8_t pktFlags = handleUsbPacket();
         if (!_configured) {
-          tIdleStart = readCycles();
+          if (pktFlags != PKT_NONE) {
+            tIdleStart = readCycles();
+          }
+        } else {
+          if (pktFlags & PKT_EP0) {
+            // Keep polling across active EP0 control transfers (e.g., SET_REPORT for NumLock LED)
+            tIdleStart = readCycles();
+            if (inGrace && _ep0State == Ep0State::IDLE) {
+              graceUntil = readCycles() + EP0_SETTLE_CYCLES;
+            }
+          }
+          if (pktFlags & (PKT_EP1_TX | PKT_EP1_NAK)) {
+            if (_ep0State != Ep0State::IDLE) {
+              // Never bail out mid-EP0 control transfer!
+              tIdleStart = readCycles();
+            } else if ((pktFlags & PKT_EP1_TX) || _postConfigGrace > 0) {
+              // After sending a key report (e.g. NumLock) or right after SET_CONFIGURATION,
+              // hold the bus for up to 5ms so host's immediate SET_REPORT is never missed.
+              if (_postConfigGrace > 0) {
+                _postConfigGrace = static_cast<uint8_t>(_postConfigGrace - 1U);
+              }
+              if (!inGrace) {
+                inGrace    = true;
+                tIdleStart = readCycles();
+                graceUntil = tIdleStart + POST_TX_GRACE_CYCLES;
+              }
+            } else if (!inGrace) {
+              // Idle NAK with no pending EP0 transfer -> exit immediately into 15ms I2C window
+              ep1Handled = true;
+              break;
+            }
+          }
         }
       } else if (pins == 0) {
         uint32_t now = readCycles();
@@ -514,17 +620,18 @@ void IRAM_ATTR SoftUsbTransport::pollBusWindow(uint32_t windowCycles) {
           inSe0    = true;
           se0Start = now;
         } else if ((now - se0Start) >= 320000UL) {  // >= 2.0 ms sustained SE0 = USB Bus Reset
-          _address        = 0;
-          _pendingAddress = 0;
-          _configured     = false;
-          _ep0State       = Ep0State::IDLE;
-          _ep0Toggle      = true;
-          _ep0NeedZlp     = false;
-          _ep0Len         = 0;
-          _ep0Offset      = 0;
-          _ep1Toggle      = false;
-          _leds           = 0;
-          _reportDirty    = false;
+          _address         = 0;
+          _pendingAddress  = 0;
+          _configured      = false;
+          _ep0State        = Ep0State::IDLE;
+          _ep0Toggle       = true;
+          _ep0NeedZlp      = false;
+          _ep0Len          = 0;
+          _ep0Offset       = 0;
+          _ep1Toggle       = false;
+          _postConfigGrace = 0;
+          _leds            = 0;
+          clearEp1Queue();
           _resetCount++;
           gUsbDiag.resets++;
           // Temporarily re-enable interrupts while waiting for 10-50ms SE0 reset pulse to end
@@ -535,6 +642,7 @@ void IRAM_ATTR SoftUsbTransport::pollBusWindow(uint32_t windowCycles) {
           }
           portDISABLE_INTERRUPTS();
           inSe0         = false;
+          inGrace       = false;
           tHardStart    = readCycles();
           tIdleStart    = tHardStart;
           sliceStart    = tHardStart;
@@ -543,6 +651,12 @@ void IRAM_ATTR SoftUsbTransport::pollBusWindow(uint32_t windowCycles) {
         }
       } else {
         inSe0 = false;
+      }
+
+      if (inGrace && _ep0State == Ep0State::IDLE &&
+          static_cast<int32_t>(readCycles() - graceUntil) >= 0) {
+        ep1Handled = true;
+        break;
       }
     }
 
@@ -763,11 +877,12 @@ void IRAM_ATTR SoftUsbTransport::sendPreEncoded(const uint8_t* syms, int symLen,
   GPIO.enable_w1tc.val = _busMask;
 }
 
-void IRAM_ATTR SoftUsbTransport::sendPacket(const uint8_t* raw, int len) {
+void IRAM_ATTR SoftUsbTransport::sendPacket(const uint8_t* raw, int len,
+                                              uint32_t preDelayCycles) {
   uint8_t syms[136];
   int     n = 0;
   encodePacketSymbols(raw, len, syms, &n);
-  sendPreEncoded(syms, n);
+  sendPreEncoded(syms, n, preDelayCycles);
 }
 
 void IRAM_ATTR SoftUsbTransport::sendHandshake(uint8_t pid) {
@@ -879,9 +994,10 @@ void IRAM_ATTR SoftUsbTransport::processSetup(const uint8_t* s) {
       return;
     }
     if (bRequest == 0x09) {  // SET_CONFIGURATION
-      _configured = (wValue != 0);
-      _ep1Toggle  = false;
-      _ep0State   = Ep0State::STATUS_IN;
+      _configured      = (wValue != 0);
+      _ep1Toggle       = false;
+      _postConfigGrace = _configured ? 12 : 0;
+      _ep0State        = Ep0State::STATUS_IN;
       return;
     }
     // CLEAR_FEATURE / SET_FEATURE -> accept with ZLP status
@@ -889,10 +1005,23 @@ void IRAM_ATTR SoftUsbTransport::processSetup(const uint8_t* s) {
     return;
   }
 
+  // Standard Endpoint OUT requests (e.g., CLEAR_FEATURE ENDPOINT_HALT on EP1)
+  if (bmRequestType == 0x02) {
+    if (bRequest == 0x01) {  // CLEAR_FEATURE
+      const uint16_t wIndex = static_cast<uint16_t>(s[4] | (s[5] << 8));
+      if ((wIndex & 0x8F) == 0x81) {
+        _ep1Toggle = false;
+      }
+    }
+    _ep0State = Ep0State::STATUS_IN;
+    return;
+  }
+
   // HID Class OUT requests (bmRequestType == 0x21)
   if (bmRequestType == 0x21) {
-    if (bRequest == 0x09 && wLength >= 1) {  // SET_REPORT (Keyboard LEDs)
-      _ep0State = Ep0State::DATA_OUT_LED;
+    if (bRequest == 0x09 && wLength >= 1) {  // SET_REPORT
+      // Output Report (type 2) carries the 1-byte Keyboard LED state (bit 0 = NumLock)
+      _ep0State = ((wValue >> 8) == 0x02) ? Ep0State::DATA_OUT_LED : Ep0State::DATA_OUT_IGNORE;
       return;
     }
     if (bRequest == 0x0A) {  // SET_IDLE
@@ -928,8 +1057,8 @@ void IRAM_ATTR SoftUsbTransport::processSetup(const uint8_t* s) {
   }
 }
 
-bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
-  bool    handledEp1 = false;
+uint8_t IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
+  uint8_t pktFlags = PKT_NONE;
   uint8_t rx[16];
   int len = receivePacket(rx, sizeof(rx), /*alreadyInSync=*/true, 800);
   if (len > 0) {
@@ -944,7 +1073,7 @@ bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
       const uint8_t  rxCrc5  = static_cast<uint8_t>((token16 >> 11) & 0x1F);
       if (rxCrc5 != crc5(token16 & 0x07FF)) {
         gUsbDiag.crc5Bad++;
-        return false;
+        return PKT_NONE;
       }
       const uint8_t addr = rx[1] & 0x7F;
       const uint8_t endp = static_cast<uint8_t>(((rx[1] >> 7) & 0x01) | ((rx[2] & 0x07) << 1));
@@ -966,6 +1095,7 @@ bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
                 sendHandshake(PID_ACK);
                 gUsbDiag.setups++;
                 processSetup(&data[1]);
+                pktFlags |= PKT_EP0;
               }
             }
             break;
@@ -973,6 +1103,7 @@ bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
 
           case PID_IN: {
             if (endp == 0) {
+              pktFlags |= PKT_EP0;
               if (_ep0State == Ep0State::DATA_IN) {
                 if (_ep0Offset < _ep0Len) {
                   uint16_t rem   = _ep0Len - _ep0Offset;
@@ -1026,9 +1157,19 @@ bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
                 gUsbDiag.ep1LastHs = (hlen >= 1) ? hs[0] : 0x00;
                 if (hlen >= 1 && hs[0] == PID_ACK) {
                   gUsbDiag.ep1Ack++;
-                  _ep1Toggle   = !_ep1Toggle;
-                  _reportDirty = false;
-                  handledEp1   = true;
+                  _ep1Toggle = !_ep1Toggle;
+                  if (_ep1QCount > 1) {
+                    _ep1QHead  = static_cast<uint8_t>((_ep1QHead + 1U) % EP1_QUEUE_SIZE);
+                    _ep1QCount = static_cast<uint8_t>(_ep1QCount - 1U);
+                    rebuildEp1Packets(_ep1Queue[_ep1QHead]);
+                    _reportDirty = true;
+                  } else {
+                    _ep1QHead    = 0;
+                    _ep1QTail    = 0;
+                    _ep1QCount   = 0;
+                    _reportDirty = false;
+                  }
+                  pktFlags |= PKT_EP1_TX;
                 } else {
                   gUsbDiag.ep1NoAck++;
                   // Stay inside pollBusWindow() to catch immediate host retry!
@@ -1036,7 +1177,7 @@ bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
               } else {
                 gUsbDiag.ep1Nak++;
                 sendHandshake(PID_NAK);
-                handledEp1 = true;
+                pktFlags |= PKT_EP1_NAK;
               }
             } else {
               sendHandshake(PID_STALL);
@@ -1045,16 +1186,31 @@ bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
           }
 
           case PID_OUT: {
+            if (endp != 0) {
+              sendHandshake(PID_STALL);
+              break;
+            }
             uint8_t data[16];
             int dlen = receivePacket(data, sizeof(data), /*alreadyInSync=*/false, 3500);
             if (dlen >= 3 && (data[0] == PID_DATA0 || data[0] == PID_DATA1)) {
-              sendHandshake(PID_ACK);
-              if (_ep0State == Ep0State::DATA_OUT_LED && dlen >= 4) {
-                // 1-byte HID Keyboard LED output report (bit 0 = NumLock)
-                _leds     = data[1];
-                _ep0State = Ep0State::STATUS_IN;
-              } else if (_ep0State == Ep0State::STATUS_OUT) {
-                _ep0State = Ep0State::IDLE;
+              const int      payloadLen = dlen - 3;
+              const uint16_t rxCrc      = static_cast<uint16_t>(data[dlen - 2] | (data[dlen - 1] << 8));
+              const uint16_t calcCrc    = (payloadLen > 0) ? crc16(&data[1], payloadLen) : 0x0000;
+              if (rxCrc == calcCrc) {
+                sendHandshake(PID_ACK);
+                gUsbDiag.ep0Out++;
+                pktFlags |= PKT_EP0;
+                if (_ep0State == Ep0State::DATA_OUT_LED && payloadLen >= 1) {
+                  // 1-byte HID Keyboard LED output report (bit 0 = NumLock)
+                  _leds             = data[1];
+                  gUsbDiag.lastLed  = data[1];
+                  gUsbDiag.ledUpdates++;
+                  _ep0State         = Ep0State::STATUS_IN;
+                } else if (_ep0State == Ep0State::DATA_OUT_IGNORE) {
+                  _ep0State = Ep0State::STATUS_IN;
+                } else if (_ep0State == Ep0State::STATUS_OUT) {
+                  _ep0State = Ep0State::IDLE;
+                }
               }
             }
             break;
@@ -1066,5 +1222,5 @@ bool IRAM_ATTR SoftUsbTransport::handleUsbPacket() {
       }
     }
   }
-  return handledEp1;
+  return pktFlags;
 }

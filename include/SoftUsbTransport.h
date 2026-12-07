@@ -41,6 +41,7 @@ private:
     DATA_IN,
     STATUS_IN,
     DATA_OUT_LED,
+    DATA_OUT_IGNORE,
     STATUS_OUT,
   };
 
@@ -49,15 +50,17 @@ private:
   void handleBusReset();
 
   void pollBusWindow(uint32_t windowCycles);
-  bool handleUsbPacket();
+  uint8_t handleUsbPacket();
 
   int  receivePacket(uint8_t* out, int maxLen, bool alreadyInSync, uint32_t timeoutCycles);
   void encodePacketSymbols(const uint8_t* raw, int len, uint8_t* symsOut, int* symLenOut);
   void sendPreEncoded(const uint8_t* syms, int symLen, uint32_t preDelayCycles = 0);
-  void sendPacket(const uint8_t* raw, int len);
+  void sendPacket(const uint8_t* raw, int len, uint32_t preDelayCycles = 0);
   void sendHandshake(uint8_t pid);
   void sendDataPacket(uint8_t pid, const uint8_t* payload, int len);
-  void rebuildEp1Packets();
+  void rebuildEp1Packets(const uint8_t* report);
+  void enqueueEp1Report();
+  void clearEp1Queue();
   void processSetup(const uint8_t* setup);
   void queueEp0Response(const uint8_t* data, uint16_t len, uint16_t reqLen);
 
@@ -80,22 +83,28 @@ private:
   volatile Ep0State _ep0State       = Ep0State::IDLE;
   volatile bool     _ep0Toggle      = true;
   volatile bool     _ep0NeedZlp     = false;
-  volatile bool     _ep1Toggle      = false;
-  volatile uint8_t  _idleRate       = 0;
-  volatile uint8_t  _protocol       = 1;  // 1 = Report protocol
-  volatile uint8_t  _leds           = 0;
+  volatile bool     _ep1Toggle       = false;
+  volatile uint8_t  _postConfigGrace = 0;
+  volatile uint8_t  _idleRate        = 0;
+  volatile uint8_t  _protocol        = 1;  // 1 = Report protocol
+  volatile uint8_t  _leds            = 0;
 
   // Control endpoint TX buffer (DRAM)
   uint8_t           _ep0Buf[80]     = {0};
   volatile uint16_t _ep0Len         = 0;
   volatile uint16_t _ep0Offset      = 0;
 
-  // HID interrupt endpoint report buffer (8 bytes: mod, res, k0..k5)
-  uint8_t           _keyReport[8]     = {0};
-  volatile bool     _reportDirty      = false;
+  // HID interrupt endpoint report buffer (8 bytes: mod, res, k0..k5) + 8-deep FIFO
+  static constexpr uint8_t EP1_QUEUE_SIZE = 8;
+  uint8_t           _keyReport[8]                 = {0};
+  uint8_t           _ep1Queue[EP1_QUEUE_SIZE][8]  = {{0}};
+  volatile uint8_t  _ep1QHead                     = 0;
+  volatile uint8_t  _ep1QTail                     = 0;
+  volatile uint8_t  _ep1QCount                    = 0;
+  volatile bool     _reportDirty                  = false;
   // Pre-encoded NRZI waveforms for EP1 DATA0 ([0]) & DATA1 ([1]) -> ~0.8us TX turnaround!
-  uint8_t           _ep1Syms[2][136]  = {{0}};
-  int               _ep1SymLen[2]     = {0, 0};
+  uint8_t           _ep1Syms[2][136]              = {{0}};
+  int               _ep1SymLen[2]                 = {0, 0};
 
   // Telemetry
   volatile uint32_t _rxPackets      = 0;
